@@ -3,7 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -192,4 +199,150 @@ func makeTheHttpRequest(addr string) error {
 		defer resp.Body.Close()
 	}
 	return nil
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// statusWithHeaderValues starts a plain HTTP server with opts and returns the
+// status of a request carrying n separate values of the same header.
+func statusWithHeaderValues(t *testing.T, opts *ListenOpts, n int) int {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	port := freePort(t)
+	opts.BindHost = "127.0.0.1"
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})
+	if err := ListenAndServe(ctx, 0, port, handler, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	return getWithHeaderValues(t, http.DefaultClient, fmt.Sprintf("http://127.0.0.1:%d/", port), n)
+}
+
+// statusWithHeaderValuesTLS is like statusWithHeaderValues but starts the HTTPS
+// server, serving a generated self-signed certificate. With http2 the client
+// negotiates HTTP/2 via ALPN, otherwise it is limited to HTTP/1.1.
+func statusWithHeaderValuesTLS(t *testing.T, opts *ListenOpts, n int, http2 bool) int {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	cert, pool := selfSignedCert(t)
+	port := freePort(t)
+	opts.BindHost = "127.0.0.1"
+	opts.NoRedirect = true
+	opts.TLSListenerConfig.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})
+	if err := ListenAndServe(ctx, port, 0, handler, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: pool},
+		ForceAttemptHTTP2: http2,
+	}
+	if !http2 {
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	return getWithHeaderValues(t, &http.Client{Transport: transport}, fmt.Sprintf("https://127.0.0.1:%d/", port), n)
+}
+
+func selfSignedCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// getWithHeaderValues sends a GET carrying n values of the same header,
+// retrying until the server is accepting connections, and returns the status.
+func getWithHeaderValues(t *testing.T, client *http.Client, url string, n int) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		req.Header.Add("Impersonate-Group", fmt.Sprintf("group-%d", i))
+	}
+
+	var resp *http.Response
+	deadline := time.Now().Add(logWaitTimeout)
+	for {
+		resp, err = client.Do(req)
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(logPollInterval)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestMaxHeaderValueCountDefaultAllowsManyGroups(t *testing.T) {
+	assertPkg.Equal(t, http.StatusOK,
+		statusWithHeaderValues(t, &ListenOpts{}, 600))
+}
+
+func TestMaxHeaderValueCountDefaultRejectsFlood(t *testing.T) {
+	assertPkg.Equal(t, http.StatusRequestHeaderFieldsTooLarge,
+		statusWithHeaderValues(t, &ListenOpts{}, DefaultMaxHeaderValueCount+1))
+}
+
+func TestMaxHeaderValueCountOverride(t *testing.T) {
+	assertPkg.Equal(t, http.StatusRequestHeaderFieldsTooLarge,
+		statusWithHeaderValues(t, &ListenOpts{MaxHeaderValueCount: 100}, 150))
+}
+
+func TestMaxHeaderValueCountTLS(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		proto := map[bool]string{false: "http1", true: "http2"}[http2]
+		t.Run(proto+"/default allows many groups", func(t *testing.T) {
+			assertPkg.Equal(t, http.StatusOK,
+				statusWithHeaderValuesTLS(t, &ListenOpts{}, 600, http2))
+		})
+		t.Run(proto+"/default rejects flood", func(t *testing.T) {
+			assertPkg.Equal(t, http.StatusRequestHeaderFieldsTooLarge,
+				statusWithHeaderValuesTLS(t, &ListenOpts{}, DefaultMaxHeaderValueCount+1, http2))
+		})
+		t.Run(proto+"/override", func(t *testing.T) {
+			assertPkg.Equal(t, http.StatusRequestHeaderFieldsTooLarge,
+				statusWithHeaderValuesTLS(t, &ListenOpts{MaxHeaderValueCount: 100}, 150, http2))
+		})
+	}
 }
