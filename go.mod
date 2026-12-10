@@ -1,6 +1,6 @@
 module github.com/rancher/dynamiclistener
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/google/renameio/v2 v2.0.2
